@@ -52,7 +52,9 @@ To turn it off, run `hermes plugins disable hermes-linear-chat` and restart the 
 - **Who sees the answer:** everyone who can open the issue. A Linear thread is not a private chat.
 - **What it stores:** `linear-chat.sqlite3` in the Hermes home, with the IDs of the comments already answered. No text of a comment.
 - **What the model sees:** your comment (up to 8,000 characters), the issue key and the comment's URL.
-- **Permissions:** a Linear turn gets the toolsets your gateway gives Telegram. A comment cannot run a gateway command or approve
+- **Permissions:** a Linear turn gets the toolsets your gateway gives Telegram. One case needs your hand: a toolset that comes from a
+  plugin and that you turned off for Telegram stays on in Linear until you copy `known_plugin_toolsets.telegram` to
+  `known_plugin_toolsets.linearchat` in `config.yaml`. A comment cannot run a gateway command or approve
   anything. When a step needs approval, the thread says so without showing the command, and the step does not run.
 - **Scripts with your personal API key** comment as you, so they are answered. Give them a prefix and set `LINEAR_CHAT_IGNORE_PREFIX`.
   Comments made through a connector (MCP or another OAuth app) are recognised and skipped.
@@ -85,6 +87,8 @@ If you want mentions, delegation or the agent working on tickets with tools, and
 - **Linear refused the answer:** it is kept and posted when Linear accepts it, for one hour.
 - **The answer may have arrived** (a timeout, a dropped connection): it is not sent again. You may miss an answer, never get it twice.
 - **A second comment on the same issue** waits for the running answer, then gets its own.
+- **The agent needs to ask you something:** it asks in its answer, and your next comment is the reply. The buttons of Hermes' `clarify`
+  tool do not exist in Linear.
 - **The gateway restarts in the middle of an answer:** the comment is read again.
 
 No log line carries the text of a comment, a token or a secret, except that a notice of the gateway itself is written to the log

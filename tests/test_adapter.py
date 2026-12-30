@@ -877,6 +877,15 @@ class Outbound(Base):
         self.assertEqual([body for _, _, body in self.poster.calls], [chat.TEXTS["en"]["approval"]])
         self.assertEqual(self.state.state("c1"), "claimed", "its answer is still to come")
 
+    async def test_an_approval_asked_after_the_answer_is_announced_too_and_its_command_is_not_logged(self):
+        adapter = self.make()
+        self.reader.batches = [[comment()]]
+        await adapter.tick()
+        await adapter.send("ENG-123", "done", metadata=FINAL)
+        with self.assertNoLogs(chat.logger, logging.INFO), self.assertNoLogs(adapter_mod.logger, logging.INFO):
+            await adapter.send("ENG-123", "Run `deploy --all`? Reply /approve", metadata={**INTERIM, "is_approval_prompt": True})
+        self.assertEqual([body for _, _, body in self.poster.calls], ["done", chat.TEXTS["en"]["approval"]])
+
     async def test_a_question_refused_for_the_credentials_can_be_retried_like_an_answer(self):
         adapter = self.make()
         self.reader.batches = [[comment()]]
@@ -1095,6 +1104,17 @@ class Permission(Base):
     def test_without_a_telegram_list_it_gets_the_default_toolset_of_telegram(self):
         adapter = self.make(user_config=lambda: {})
         self.assertEqual(adapter.toolsets_for_source(None), ["hermes-telegram"])
+
+    def test_a_config_that_cannot_be_read_gives_no_tools(self):
+        """Telegram may be restricted there: its default would be more than the owner allowed."""
+        with mock.patch.dict(sys.modules, {"hermes_cli.config_effective": None}), self.assertLogs(adapter_mod.logger, logging.WARNING):
+            self.assertEqual(adapter_mod.LinearChatAdapter(PlatformConfig(enabled=True, extra=EXTRA)).toolsets_for_source(None), [])
+
+    def test_the_agent_is_told_to_ask_in_its_answer(self):
+        """The clarify tool waits for a reply that a Linear comment cannot give (allow_gateway_control=False)."""
+        ctx = mock.Mock()
+        adapter_mod.register_platform(ctx)
+        self.assertIn("clarify", ctx.register_platform.call_args.kwargs["platform_hint"])
 
     def test_the_gateway_resolves_the_same_tools_for_the_two_platforms(self):
         from hermes_cli.tools_config import _get_platform_tools

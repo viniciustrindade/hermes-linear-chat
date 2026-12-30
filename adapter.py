@@ -15,7 +15,8 @@ What the Linear text is allowed to do (the text is data, never a permission):
   ("approve", "yes"), a clarify answer or any other control reply; a dangerous command that needs approval therefore times out
   and is refused in a Linear turn, it cannot be approved from a Linear comment;
 * the text is quoted under a header that says so (``chat.build_prompt``), so it cannot start with ``/`` or forge a header;
-* ``toolsets_for_source`` gives the turn the toolsets this gateway gives Telegram, no more;
+* ``toolsets_for_source`` gives the turn the toolsets this gateway gives Telegram. Hermes adds the toolsets of installed plugins on its
+  own, unless they are listed for this platform too in ``known_plugin_toolsets`` (see the README);
 * the sender is checked three times: by the reader (Linear user id of the owner), by ``allow_from`` of the platform (the gateway's
   own authorization, seeded with the owner id) and by ``connect`` (refuses to start without it).
 """
@@ -100,13 +101,9 @@ def validate_config(config: Any) -> bool:
 
 
 def _load_user_config() -> dict:
-    try:
-        from hermes_cli.config_effective import load_user_config_effective
+    from hermes_cli.config_effective import load_user_config_effective
 
-        return load_user_config_effective(Path(get_hermes_home()) / "config.yaml") or {}
-    except Exception:
-        logger.debug("[linear-chat] config.yaml not readable for the toolsets", exc_info=True)
-        return {}
+    return load_user_config_effective(Path(get_hermes_home()) / "config.yaml") or {}
 
 
 _released: set = set()  # state files whose claims of the previous process were given back by this one
@@ -391,10 +388,10 @@ class LinearChatAdapter(BasePlatformAdapter):
         # must not settle the comment: its answer is still to come, and a restart has to read it again.
         meta = metadata or {}
         if not meta.get("notify"):
-            if meta.get("_interim_send") and not self._pending.get(str(chat_id)):  # e.g. the self-improvement review, after the answer
-                return self._keep_out(chat_id, content)
             if meta.get("is_approval_prompt"):  # its text has the command, and everyone who can open the issue reads the thread
                 content = lc.TEXTS[self._language]["approval"]
+            elif meta.get("_interim_send") and not self._pending.get(str(chat_id)):  # e.g. the self-improvement review, after the answer
+                return self._keep_out(chat_id, content)
             try:
                 return SendResult(success=True, message_id=await self._write(self._poster.reply, target, content))
             except (ls.LinearAuthError, ls.SourceError) as err:
@@ -460,8 +457,12 @@ class LinearChatAdapter(BasePlatformAdapter):
     # -- permission -----------------------------------------------------------------------------
 
     def toolsets_for_source(self, source) -> Optional[list]:
-        """The toolsets the gateway gives Telegram: a Linear turn never has more than that."""
-        listed = ((self._user_config().get("platform_toolsets") or {}).get(MIRRORED_PLATFORM))
+        """The toolsets the gateway gives Telegram."""
+        try:
+            listed = ((self._user_config().get("platform_toolsets") or {}).get(MIRRORED_PLATFORM))
+        except Exception:  # Telegram may be restricted there: no tools, never the default ones
+            logger.warning("[linear-chat] config.yaml not readable: this turn has no tools", exc_info=True)
+            return []
         if isinstance(listed, list):  # an empty list too: Telegram without tools is Linear without tools
             return [str(item) for item in listed]
         try:
@@ -486,7 +487,8 @@ def register_platform(ctx) -> None:
         allowed_users_env=ALLOWED_USERS_ENV,
         max_message_length=lc.MAX_REPLY,
         platform_hint=("You are answering in a Linear issue thread as your own Linear app. The owner's comment arrives quoted as data. "
-                       "Markdown is fine; keep it short, like a chat reply."),
+                       "Markdown is fine; keep it short, like a chat reply. Do not use the clarify tool: its reply cannot reach you here. "
+                       "Ask at the end of your answer, and the owner's next comment brings the reply."),
         emoji="💬",
         display_tier="minimal",  # no tool-progress, streaming or interim messages: one comment per answer
         # busy_input_mode=steer echoes "Steered into current run" through adapter.send, which here is a comment in the issue: off by default
