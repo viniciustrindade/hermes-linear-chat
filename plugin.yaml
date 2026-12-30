@@ -1,0 +1,50 @@
+name: hermes-linear-chat
+label: Linear chat
+# `kind: platform` on purpose: Hermes keeps the variables declared secret here out of the environment of the agent's tools.
+kind: platform
+version: 0.1.0
+requires_hermes: ">=1.0.6"
+description: >
+  Talk to your agent from Linear comments. Write a normal comment on an issue, with no mention, and the answer comes back in the same
+  thread, from your own Linear app. It polls the Linear API: no webhook, no open port, no public address.
+author: viniciustrindade
+license: MIT
+homepage: https://github.com/viniciustrindade/hermes-linear-chat
+tags: [gateway, linear, chat, comments]
+requires_env:
+  - name: LINEAR_CHAT_CLIENT_ID
+    description: "Client ID of your Linear OAuth app, with client credentials tokens turned on"
+    prompt: "Linear app client ID"
+    url: "https://linear.app/settings/api/applications"
+    password: false
+  - name: LINEAR_CHAT_CLIENT_SECRET
+    description: "Client secret of that Linear OAuth app"
+    prompt: "Linear app client secret"
+    url: "https://linear.app/settings/api/applications"
+    password: true
+    secret: true
+  - name: LINEAR_CHAT_OWNER_ID
+    description: "Your Linear user ID (a UUID). Only this person is answered"
+    prompt: "Your Linear user ID (UUID)"
+    password: false
+  - name: LINEAR_CHAT_TEAMS
+    description: "Team keys to listen to, comma-separated (the ENG in ENG-123)"
+    prompt: "Linear team keys (comma-separated)"
+    password: false
+optional_env:
+  - name: LINEAR_CHAT_INTERVAL
+    description: "Seconds between two reads of Linear, 5 to 300 (default 10)"
+    prompt: "Seconds between reads (or empty)"
+    password: false
+  - name: LINEAR_CHAT_LANGUAGE
+    description: "Language of the few texts the plugin writes itself: en (default) or pt"
+    prompt: "Language, en or pt (or empty)"
+    password: false
+  - name: LINEAR_CHAT_SCOPE
+    description: "OAuth scope of the token. Set it only when another tool of yours mints tokens for the same Linear app: both must ask for the same string"
+    prompt: "OAuth scope (or empty)"
+    password: false
+  - name: LINEAR_CHAT_IGNORE_PREFIX
+    description: "Comments that start with this text are not answered (for scripts that comment with your personal API key)"
+    prompt: "Prefix to ignore (or empty)"
+    password: false

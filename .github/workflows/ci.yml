@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest supported Hermes and the current one.
+        include:
+          - hermes: v1.0.6
+            sha: bfc3c81caa2837c53baa6930c3c9a458b1c0acc0
+          - hermes: v1.1.2
+            sha: d8778557d325ba4ad5c7da02ec9717c7e7b72e66
+    name: tests (Hermes ${{ matrix.hermes }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: NousResearch/hermes-agent
+          ref: ${{ matrix.sha }}
+          path: .hermes-agent
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements-ci.txt
+      - env:
+          HERMES_AGENT_DIR: ${{ github.workspace }}/.hermes-agent
+        run: python -I -m unittest discover -s tests
