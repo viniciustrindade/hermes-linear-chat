@@ -46,6 +46,7 @@ logger = logging.getLogger(__name__)
 MIRRORED_PLATFORM = "telegram"  # the platform whose toolsets a Linear turn gets
 ALLOWED_USERS_ENV = "LINEAR_CHAT_ALLOWED_USERS"
 BACKOFF_MAX = 300
+ISSUE_WAIT = 10  # seconds for reading the issue before a turn; after that the turn starts without it
 KNOWN_MAX = 200  # settled comments remembered to route what comes after their answer; the ones without an answer are in _pending
 _logged: set = set()
 
@@ -136,6 +137,8 @@ class LinearChatAdapter(BasePlatformAdapter):
         self._held: list = []  # comments the gateway has not taken: their issue has a running turn, or the hand-over failed
         self._unsent: dict = {}  # comment id -> (comment, answer, first refusal): Linear refused it; tick() posts it
         self._closing: set = set()  # comment ids whose session is to be closed when the wait of _quiet_until is over
+        self._skip_issue = False  # one failed read of an issue is enough for a cycle: a slow Linear would delay every comment in it
+        self._issue_pause = 0.0  # seconds Linear asked for on the read of an issue, for _run to obey as on any read
         self._quiet_until = datetime.min.replace(tzinfo=UTC)  # Linear asked for no requests before this (``Retry-After``)
 
     # -- lifecycle ------------------------------------------------------------------------------
@@ -207,6 +210,8 @@ class LinearChatAdapter(BasePlatformAdapter):
                 failures += 1
                 logger.exception("[linear-chat] cycle failed; retrying")
                 wait = min(BACKOFF_MAX, self._interval * 2 ** min(failures, 5))
+            pause, self._issue_pause = self._issue_pause, 0.0
+            wait = max(wait, min(lc.CATCH_UP.total_seconds(), pause))
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=wait)
             except asyncio.TimeoutError:
@@ -214,6 +219,7 @@ class LinearChatAdapter(BasePlatformAdapter):
 
     async def tick(self) -> int:
         """One poll and the dispatch of what it found; returns how many turns were started. Raises what the read raises."""
+        self._skip_issue = False
         try:
             comments = await asyncio.to_thread(self._reader.poll)
         except ls.SourceError as err:
@@ -258,7 +264,11 @@ class LinearChatAdapter(BasePlatformAdapter):
                                    user_id=comment.author_id, user_name=comment.author_name, message_id=comment.id)
         event = MessageEvent(text=lc.build_prompt(comment, self._language), message_type=MessageType.TEXT, source=source, message_id=comment.id,
                              timestamp=comment.created_at, allow_gateway_control=False)
-        if self._turn_running(event):  # one comment, one turn, one answer: Hermes would join it to the running turn, or queue it
+        running = self._turn_running(event)
+        if not running:
+            event.text = lc.build_prompt(comment, self._language, await self._issue_of(comment))
+            running = self._turn_running(event)  # Hermes may have started one of its own meanwhile
+        if running:  # one comment, one turn, one answer: Hermes would join it to the running turn, or queue it
             self._held.append(comment)  # not claimed: a restart reads it again
             if comment.id not in self._sessions and self._now() >= self._quiet_until:
                 await self._think(comment)
@@ -283,6 +293,20 @@ class LinearChatAdapter(BasePlatformAdapter):
             logger.warning("[linear-chat] the gateway did not take the turn of %s; it will be offered again", comment.id)
             return 0
         return 1
+
+    async def _issue_of(self, comment: lc.Comment) -> Optional[str]:
+        """What the agent is told about the issue; None when Linear does not say: the comment is answered all the same."""
+        if self._skip_issue or self._now() < self._quiet_until:
+            return None
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(self._reader.context, comment), ISSUE_WAIT)
+        except (ls.SourceError, ls.LinearAuthError, asyncio.TimeoutError) as err:
+            self._skip_issue = True
+            if isinstance(err, ls.SourceError):
+                self._hush(err)
+                self._issue_pause = float(err.retry_after)
+            logger.warning("[linear-chat] %s goes to the agent without its issue (%s)", comment.id, str(err) or type(err).__name__)
+            return None
 
     def _turn_running(self, event: MessageEvent) -> bool:
         key = self._event_session_key(event)

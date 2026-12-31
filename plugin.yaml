@@ -2,7 +2,7 @@ name: hermes-linear-chat
 label: Linear chat
 # `kind: platform` on purpose: Hermes keeps the variables declared secret here out of the environment of the agent's tools.
 kind: platform
-version: 0.1.0
+version: 0.2.0
 requires_hermes: ">=1.0.6"
 description: >
   Talk to your agent from Linear comments. Write a normal comment on an issue, with no mention, and the answer comes back in the same

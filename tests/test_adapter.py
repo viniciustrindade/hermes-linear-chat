@@ -56,9 +56,17 @@ class FakeReader:
         self.batches = []  # each poll pops one batch; an Exception in it is raised
         self.polls = 0
         self.kept = []  # per commit: the oldest comment a restart has to read again
+        self.issue = "State: Todo"  # an Exception is raised, a callable is run
+        self.asked = []  # the comments whose issue was read
 
     def commit(self, keep_from=None):
         self.kept.append(keep_from)
+
+    def context(self, target):
+        self.asked.append(target.id)
+        if isinstance(self.issue, Exception):
+            raise self.issue
+        return self.issue() if callable(self.issue) else self.issue
 
     def poll(self):
         self.polls += 1
@@ -267,8 +275,71 @@ class Inbound(Base):
         (event,) = self.events
         self.assertEqual((event.source.platform, event.source.chat_id, event.source.chat_type), (Platform("linearchat"), "ENG-123", "dm"))
         self.assertEqual((event.source.user_id, event.message_id), (OWNER, "c1"))
-        self.assertEqual(event.text, chat.build_prompt(comment("c1", "hi there")))
+        self.assertEqual(event.text, chat.build_prompt(comment("c1", "hi there"), "en", "State: Todo"))
         self.assertEqual(self.state.state("c1"), "claimed")
+
+    async def test_without_the_issue_the_comment_is_answered_all_the_same(self):
+        for failure in (ls.SourceError("Linear is unreachable (URLError)"), ls.LinearAuthError("no"), lambda: time.sleep(0.3) or "too late"):
+            with self.subTest(failure=failure), mock.patch.object(adapter_mod, "ISSUE_WAIT", 0.05):
+                self.setUp()
+                adapter = self.make()
+                self.reader.issue, self.reader.batches = failure, [[comment("c1")]]
+                self.assertEqual(await adapter.tick(), 1)
+                self.assertEqual(self.events[0].text, chat.build_prompt(comment("c1")))
+
+    async def test_the_issue_is_not_read_during_a_pause_linear_asked_for_elsewhere(self):
+        adapter = self.make()
+        adapter._quiet_until = T0 + timedelta(seconds=30)  # e.g. on the post of an answer
+        self.reader.batches = [[comment("c1")]]
+        self.assertEqual(await adapter.tick(), 1)
+        self.assertEqual((self.reader.asked, self.events[0].text), ([], chat.build_prompt(comment("c1"))))
+
+    async def test_the_log_says_why_the_issue_was_not_read(self):
+        adapter = self.make()
+        self.reader.issue, self.reader.batches = (lambda: time.sleep(0.3)), [[comment("c1")]]
+        with mock.patch.object(adapter_mod, "ISSUE_WAIT", 0.05), self.assertLogs(adapter_mod.logger, "WARNING") as logs:
+            await adapter.tick()
+        self.assertIn("TimeoutError", logs.output[0])
+
+    async def test_a_slow_linear_delays_a_cycle_once_and_not_once_per_comment(self):
+        adapter = self.make()
+        self.reader.issue = asyncio.TimeoutError()
+        self.reader.batches = [[comment("c1"), comment("c2", issue="ENG-1"), comment("c3", issue="ENG-2")], [comment("c4", issue="ENG-3")]]
+        self.assertEqual(await adapter.tick(), 3)
+        self.assertEqual(self.reader.asked, ["c1"])
+        self.reader.issue = "State: Todo"
+        self.assertEqual(await adapter.tick(), 1)
+        self.assertEqual(self.reader.asked, ["c1", "c4"], "the next cycle tries again")
+
+    async def test_a_pause_linear_asked_for_on_the_issue_is_kept_and_nothing_more_is_read(self):
+        adapter = self.make()
+        self.reader.issue = ls.SourceError("Linear answered HTTP 429", 90, nothing_created=True)
+        self.reader.batches = [[comment("c1"), comment("c2", issue="ENG-1")]]
+        self.assertEqual(await adapter.tick(), 2)
+        self.assertEqual(self.reader.asked, ["c1"])
+        self.assertEqual(adapter._quiet_until, T0 + timedelta(seconds=90))
+
+    async def test_the_issue_is_read_when_the_turn_starts_and_not_while_the_comment_waits(self):
+        adapter = self.make()
+        turns, _, settle, _ = self._real_gateway(adapter)
+        self.reader.batches = [[comment("c1")], [comment("c2")]]
+        for _ in range(3):
+            await adapter.tick()
+        self.assertEqual(self.reader.asked, ["c1"])
+        await settle()
+        await adapter.tick()
+        await settle()
+        self.assertEqual((self.reader.asked, turns), (["c1", "c2"], ["c1", "c2"]))
+
+    async def test_a_turn_that_starts_while_the_issue_is_read_holds_the_comment(self):
+        """Hermes starts turns of its own (the notice of a background process): the comment must not be joined to one."""
+        adapter = self.make()
+        running = iter([False, True])
+        adapter._turn_running = lambda event: next(running)
+        self.reader.batches = [[comment("c1")]]
+        self.assertEqual(await adapter.tick(), 0)
+        self.assertEqual((self.events, [held.id for held in adapter._held]), ([], ["c1"]))
+        self.assertIsNone(self.state.state("c1"))
 
     async def test_the_text_never_controls_the_gateway(self):
         adapter = self.make()
@@ -1156,6 +1227,27 @@ class Lifecycle(Base):
             with mock.patch.object(adapter_mod.asyncio, "wait_for", wait_for):
                 await adapter._run()
             self.assertEqual(waits, [waited])
+
+    async def test_a_pause_asked_for_on_the_issue_stops_the_reads_too(self):
+        real = asyncio.wait_for
+        for asked, waited in ((400, 400), (86_400, 3600), (0, 10)):
+            with self.subTest(asked=asked):
+                self.setUp()
+                adapter, waits = self.make(), []
+                adapter._stop, adapter._interval = asyncio.Event(), 10
+                self.reader.issue, self.reader.batches = ls.SourceError("HTTP 429", retry_after=asked), [[comment("c1")]]
+
+                async def wait_for(waiter, timeout):
+                    if timeout == adapter_mod.ISSUE_WAIT and not self.events:
+                        return await real(waiter, 5)
+                    waiter.close()
+                    waits.append(timeout)
+                    if len(waits) == 2:
+                        adapter._stop.set()
+
+                with mock.patch.object(adapter_mod.asyncio, "wait_for", wait_for):
+                    await adapter._run()
+                self.assertEqual(waits, [waited, 10], "and only once")
 
     async def test_it_refuses_to_start_unless_the_platform_allows_exactly_the_owner(self):
         for allow in ([], [STRANGER], [OWNER, STRANGER]):

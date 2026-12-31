@@ -51,7 +51,12 @@ To turn it off, run `hermes plugins disable hermes-linear-chat` and restart the 
   ends without an answer, and some notices of the gateway (a restart, a session reset). It edits and deletes nothing.
 - **Who sees the answer:** everyone who can open the issue. A Linear thread is not a private chat.
 - **What it stores:** `linear-chat.sqlite3` in the Hermes home, with the IDs of the comments already answered. No text of a comment.
-- **What the model sees:** your comment (up to 8,000 characters), the issue key and the comment's URL.
+- **What the model sees:** your comment (up to 8,000 characters), its URL, and the issue as it is now: title, state, assignee, project,
+  the first five attachments (pull requests, for example), the description (3,000 characters) and the five comments before yours (800
+  each), with the name of who wrote them and when. That is what lets it answer in seconds, without opening tools to find the issue. All
+  of it stays in the Hermes session. If Linear does not give the issue within 10 seconds, the model gets your comment alone.
+- **Other people's text reaches your agent:** whoever can write in the issue, people or integrations such as GitHub and Slack, can write
+  in what the model sees. It arrives quoted and marked as data, but no mark stops every prompt injection. List only teams you trust.
 - **Permissions:** a Linear turn gets the toolsets your gateway gives Telegram. One case needs your hand: a toolset that comes from a
   plugin and that you turned off for Telegram stays on in Linear until you copy `known_plugin_toolsets.telegram` to
   `known_plugin_toolsets.linearchat` in `config.yaml`. A comment cannot run a gateway command or approve

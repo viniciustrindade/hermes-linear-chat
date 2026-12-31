@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 TOKEN_URL = "https://api.linear.app/oauth/token"
 GRAPHQL_URL = "https://api.linear.app/graphql"
-USER_AGENT = "hermes-linear-chat/0.1"
+USER_AGENT = "hermes-linear-chat/0.2"
 MAX_PAGES = 10  # per query and cycle; a flood beyond this is cut (with a warning), not followed forever
 OVERLAP = timedelta(minutes=2)  # re-read this much before the cursor; what was handled already is skipped by id
 TOKEN_MARGIN = timedelta(seconds=60)
