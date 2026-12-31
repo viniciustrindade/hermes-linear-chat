@@ -1,4 +1,4 @@
-"""Hermes plugin: talk to your agent from Linear comments, with no webhook and no open port."""
+"""Hermes plugin: talk to your agent from Linear comments, with no open port."""
 
 
 def register(ctx) -> None:

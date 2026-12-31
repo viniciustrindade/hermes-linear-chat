@@ -1,0 +1,2 @@
+LINEAR_WEBHOOK_SECRET="" # the signing secret Linear shows next to the webhook of your OAuth app
+LINEAR_CHAT_WORKER_TOKEN="" # what the plugin shows to connect: run `openssl rand -hex 32` and use the same value in Hermes

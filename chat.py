@@ -10,7 +10,7 @@ name), by ``botActor``, ``onBehalfOf`` or ``externalUser``, and by the optional 
 has ``sourceActor`` null. What the owner writes inside an agent session of this app is not a comment for Linear; ``as_comment``
 gives it the shape of one and the same rules decide. Anything this module does not recognise as the owner typing is left alone.
 
-Reading is a poll, so there is no webhook and no open port: every ``interval_seconds`` one small query asks for the
+Reading is a poll, so there is no open port: every ``interval_seconds``, or when the Worker says so (``adapter.py``), one small query asks for the
 owner's comments of the configured teams since the saved cursor, minus an overlap, and another for what was written inside agent
 sessions in the same window (author, app and team are checked here: that filter has none of them). The cursor moves only after a read that
 worked; a comment is claimed in the local SQLite file before its turn starts and marked answered when the reply is posted, so a
@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
+from urllib.parse import urlsplit
 
 from . import linear_api as ls
 
@@ -97,10 +98,28 @@ class ChatSettings:
     language: str = DEFAULT_LANGUAGE
     scope: str = SCOPE
     ignore_prefix: str = ""
+    worker_url: str = ""
+
+
+def _worker_url(value: Any) -> str:
+    """The address of the Worker that says when to read, without the final slash. The token travels to it, so plain http is for this machine only."""
+    try:
+        url = (value or "").strip()
+        if not url:
+            return ""
+        parts = urlsplit(url)
+        local = parts.scheme == "http" and parts.hostname in ("127.0.0.1", "localhost")
+        fine = bool(parts.hostname) and (parts.scheme == "https" or local) and not (parts.query or parts.fragment or "@" in parts.netloc)
+        fine = fine and (parts.port is None or parts.port > 0)  # ``port`` raises on one that is not a number
+    except (AttributeError, ValueError):
+        fine = False
+    if not fine:
+        raise ValueError("LINEAR_CHAT_WORKER_URL must be the https address of your Worker (http only on localhost), with no user, query or fragment")
+    return url.rstrip("/")
 
 
 def parse_settings(owner_id: Any, teams: Any, interval_seconds: Any = None, language: Any = None, scope: Any = None,
-                   ignore_prefix: Any = None) -> ChatSettings:
+                   ignore_prefix: Any = None, worker_url: Any = None) -> ChatSettings:
     """Validates what the environment (or ``platforms.linearchat.extra``) says. Raises ValueError naming the setting, never its value."""
     if not isinstance(owner_id, str) or not _UUID.match(owner_id.strip().lower()):
         raise ValueError("LINEAR_CHAT_OWNER_ID must be the Linear user id of the owner (a UUID), not a name: the id is what is compared")
@@ -116,7 +135,7 @@ def parse_settings(owner_id: Any, teams: Any, interval_seconds: Any = None, lang
     if language not in TEXTS:
         raise ValueError(f"LINEAR_CHAT_LANGUAGE must be one of {', '.join(sorted(TEXTS))}")
     return ChatSettings(owner_id.strip().lower(), tuple(dict.fromkeys(key.strip().upper() for key in keys)), interval, language,
-                        str(scope or "").strip() or SCOPE, str(ignore_prefix or "").strip())
+                        str(scope or "").strip() or SCOPE, str(ignore_prefix or "").strip(), _worker_url(worker_url))
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -342,6 +361,10 @@ class Listing:
         if self._started is not None:
             self._state.set_cursor(min(self._started, keep_from or self._started), self._cursor)
 
+    @property
+    def unfinished(self) -> bool:
+        return self._upper is not None
+
     def read(self, start: datetime, activated: datetime, floor: datetime) -> list:
         self._started = None  # a read that raises leaves nothing to commit
         if not self._acked:  # the caller did not finish the hand-over of the last window: read the backlog again from the newest
@@ -388,12 +411,19 @@ class ChatReader:
         self._prompts = Listing(client, state, PROMPTS_QUERY, "agentActivities", {
             "type": {"eq": "prompt"}, "sourceComment": {"null": True}}, "cursor-sessions")
         self._deaf: Optional[str] = None  # which of the two could not be read last time (one warning per outage)
+        self._again = False  # that is new: worth another read soon
 
     def commit(self, keep_from: Optional[datetime] = None) -> None:
         """``keep_from``: when the oldest comment without an answer was written. No cursor passes it: until it is answered it
         exists only in memory, and a restart has to read it again."""
         self._comments.commit(keep_from)
         self._prompts.commit(keep_from)
+
+    @property
+    def unfinished(self) -> bool:
+        """The last poll left something to read: a backlog longer than one poll, or one of the two that just stopped being readable (one
+        that stays so, e.g. because Linear forbids it, can wait)."""
+        return self._again or self._comments.unfinished or self._prompts.unfinished
 
     def poll(self) -> list:
         start = self._now()
@@ -407,7 +437,8 @@ class ChatReader:
                 if getattr(err, "retry_after", 0) or failed:  # the quota is the app's, or neither could be read: the caller waits
                     raise
                 failed, reason = listing.field, err
-        if failed and self._deaf != failed:
+        self._again = bool(failed) and self._deaf != failed
+        if self._again:
             logger.warning("[linear-chat] the %s cannot be read (%s); only the rest is answered until they can", failed, reason)
         self._deaf = failed
         found = filter(None, (self._accept(node, floor) for node in nodes))

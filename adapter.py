@@ -1,9 +1,14 @@
 """Gateway platform ``linearchat``: the owner's Linear comments become direct agent turns, answered in the same Linear thread.
 
-It is a Hermes platform adapter, like Telegram's, and nothing else: no Kanban card, no queue. ``chat.ChatReader`` polls
-Linear (no webhook, no open port); each comment it returns is claimed in the local state file and handed to the gateway with
+It is a Hermes platform adapter, like Telegram's, and nothing else: no Kanban card, no queue. ``chat.ChatReader`` reads
+Linear; each comment it returns is claimed in the local state file and handed to the gateway with
 ``handle_message``, exactly the entry point a Telegram message uses. ``send`` (what the gateway calls with the agent's answer)
 posts that answer into the thread, as your agent's own Linear app.
+
+When it reads: every ``interval_seconds``; or, with ``LINEAR_CHAT_WORKER_URL``, as soon as Linear's webhook reaches your Cloudflare Worker
+(``worker/``), which says "read now" over a socket this side opens (``_listen``). The signal carries nothing of the comment: who is answered is
+decided by the same reader, from what the API says, so a false or repeated signal costs one read. While the socket is up a slow check stays
+(``CHECK``), for a webhook that went silent; while it is down, the interval is back.
 
 One Hermes session per Linear issue: ``chat_id`` is the issue identifier, and the gateway derives the session from platform and
 chat. The platform is off unless the four ``LINEAR_CHAT_*`` variables are set in the gateway's environment. Nothing here writes
@@ -25,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 from collections import OrderedDict
 from dataclasses import asdict, fields
 from datetime import UTC, datetime, timedelta
@@ -45,7 +51,12 @@ logger = logging.getLogger(__name__)
 
 MIRRORED_PLATFORM = "telegram"  # the platform whose toolsets a Linear turn gets
 ALLOWED_USERS_ENV = "LINEAR_CHAT_ALLOWED_USERS"
+WORKER_TOKEN_ENV = "LINEAR_CHAT_WORKER_TOKEN"
 BACKOFF_MAX = 300
+CHECK = 300  # seconds between two reads while the Worker's socket is up and nothing is left to do
+GAP = 2  # seconds from a read to the next one a signal may start: at most 3,600 of the 5,000 requests Linear gives the app in an hour
+REDIAL_MIN, REDIAL_MAX = 2, 60  # seconds before the socket is opened again; doubles while it does not last ``REDIAL_MAX``
+HEARTBEAT = 30  # Cloudflare answers the ping without waking the Worker; without an answer the socket is dead
 ISSUE_WAIT = 10  # seconds for reading the issue before a turn; after that the turn starts without it
 KNOWN_MAX = 200  # settled comments remembered to route what comes after their answer; the ones without an answer are in _pending
 _logged: set = set()
@@ -80,7 +91,8 @@ def env_enablement() -> Optional[dict]:
         return None
     try:
         settings = lc.parse_settings(_env("LINEAR_CHAT_OWNER_ID"), _env("LINEAR_CHAT_TEAMS"), _env("LINEAR_CHAT_INTERVAL"),
-                                     _env("LINEAR_CHAT_LANGUAGE"), _env("LINEAR_CHAT_SCOPE"), _env("LINEAR_CHAT_IGNORE_PREFIX"))
+                                     _env("LINEAR_CHAT_LANGUAGE"), _env("LINEAR_CHAT_SCOPE"), _env("LINEAR_CHAT_IGNORE_PREFIX"),
+                                     _env("LINEAR_CHAT_WORKER_URL"))
     except ValueError as err:  # names the variable, never its value
         _once(f"invalid:{err}", logging.ERROR, "[linear-chat] off: %s", err)
         return None
@@ -130,6 +142,10 @@ class LinearChatAdapter(BasePlatformAdapter):
         self._poster: Optional[lc.ChatPoster] = None
         self._stop: Optional[asyncio.Event] = None
         self._task: Optional[asyncio.Task] = None
+        self._worker: Optional[tuple] = None  # (address, token) of the Worker that says when to read
+        self._socket: Optional[asyncio.Task] = None  # keeps the connection to it
+        self._listening = False  # that connection is up
+        self._wake = asyncio.Event()  # read now: a signal, the connection came up or fell, or a turn left something to do
         self._known: "OrderedDict[str, lc.Comment]" = OrderedDict()  # comment id -> comment, to route a reply by its anchor
         self._pending: dict = {}  # chat_id -> {comment id: comment} claimed and not answered yet
         self._last: dict = {}  # chat_id -> the comment the last reply went to
@@ -171,7 +187,13 @@ class LinearChatAdapter(BasePlatformAdapter):
             if released:
                 logger.info("[linear-chat] %d comment(s) of the previous run had no answer; they are read again", released)
         self._stop = asyncio.Event()
+        self._worker = (settings.worker_url, _env(WORKER_TOKEN_ENV)) if settings.worker_url else None
+        if self._worker and not self._worker[1]:
+            logger.error("[linear-chat] %s is not set: no signals from the Worker, only the reads at the interval", WORKER_TOKEN_ENV)
+            self._worker = None
         self._task = asyncio.create_task(self._run())
+        if self._worker:
+            self._socket = asyncio.create_task(self._listen(*self._worker))
         self._mark_connected()
         logger.info("[linear-chat] reads teams %s every %ds", ",".join(settings.teams), settings.interval_seconds)
         return True
@@ -179,25 +201,31 @@ class LinearChatAdapter(BasePlatformAdapter):
     async def disconnect(self) -> None:
         if self._stop:
             self._stop.set()
-        if self._task:
-            self._task.cancel()
+        for task in filter(None, (self._socket, self._task)):
+            task.cancel()
             try:
-                await self._task
+                await task
             except asyncio.CancelledError:
                 pass
-            self._task = None
+        self._socket = self._task = None
         if self._state is not None:
             self._state.close()
         self._runtime = None
         self._mark_disconnected()
 
     async def _run(self) -> None:
-        failures = 0
+        failures, signalled, checking = 0, False, False
         while not self._stop.is_set():
-            wait = float(self._interval)
+            wait, slow = float(self._interval), False
+            self._wake.clear()  # before the read: a signal that comes during it asks for another one
             try:
-                await self.tick()
+                started = await self.tick()
                 failures = 0
+                if started and checking and not self._wake.is_set():
+                    logger.warning("[linear-chat] the slow check found a comment that no signal announced: see if the webhook in Linear is on")
+                # Nothing says the API has the comment already when its webhook arrives: a signal that finds none gets a second read.
+                if self._listening and (started or not signalled) and not self._left():
+                    wait, slow = float(CHECK), True
             except ls.LinearAuthError:
                 failures += 1
                 _once("auth", logging.ERROR, "[linear-chat] Linear rejected the app credentials; retrying")
@@ -212,10 +240,59 @@ class LinearChatAdapter(BasePlatformAdapter):
                 wait = min(BACKOFF_MAX, self._interval * 2 ** min(failures, 5))
             pause, self._issue_pause = self._issue_pause, 0.0
             wait = max(wait, min(lc.CATCH_UP.total_seconds(), pause))
+            signalled = await self._rest(wait, bool(self._worker) and not failures and self._now() >= self._quiet_until)
+            checking = slow and not signalled
+
+    def _left(self) -> bool:
+        """Something waits for the next cycle, and no signal will announce it."""
+        return bool(self._held or self._unsent or self._closing or self._reader.unfinished or self._now() < self._quiet_until)
+
+    async def _rest(self, seconds: float, free: bool) -> bool:
+        """Waits for the next read. ``free``: a signal ends the wait, once ``GAP`` is over; returns whether one did."""
+        async def over(event: asyncio.Event, timeout: float) -> bool:
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=wait)
+                await asyncio.wait_for(event.wait(), timeout=timeout)
             except asyncio.TimeoutError:
                 pass
+            return event.is_set()
+
+        if not free:
+            await over(self._stop, seconds)
+            return False
+        return not await over(self._stop, min(GAP, seconds)) and await over(self._wake, max(0, seconds - GAP))
+
+    async def _listen(self, url: str, token: str) -> None:
+        """Keeps the socket to the Worker open. Each message means "read now", and so does the connection: what came while it was down
+        was announced to nobody."""
+        try:
+            import aiohttp  # in Hermes' own core; here, because the plugin works without it
+        except ImportError:
+            logger.error("[linear-chat] aiohttp is not installed: no signals from the Worker, only the reads at the interval")
+            return
+        loop, delay, told = asyncio.get_running_loop(), REDIAL_MIN, False
+        while True:
+            began, reason = loop.time(), "closed"
+            try:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session, session.ws_connect(
+                        f"{url}/socket", headers={"Authorization": f"Bearer {token}"}, heartbeat=HEARTBEAT, max_msg_size=1024) as socket:
+                    logger.info("[linear-chat] the Worker is connected: it says when to read, and a check every %ds stays", CHECK)
+                    self._listening, told = True, False
+                    self._wake.set()
+                    async for _ in socket:
+                        self._wake.set()
+            except Exception as err:  # whatever it was, it is dialled again
+                reason = f"{type(err).__name__} {getattr(err, 'status', '')}".strip()  # not its text: it may have the headers
+            finally:
+                if self._listening:
+                    self._listening = False
+                    self._wake.set()  # out of the slow check
+            if not told:
+                logger.warning("[linear-chat] no socket to the Worker (%s); reads every %ds until it is back", reason, self._interval)
+                told = True
+            if loop.time() - began >= REDIAL_MAX:
+                delay = REDIAL_MIN
+            await asyncio.sleep(delay * random.uniform(0.8, 1.2))
+            delay = min(REDIAL_MAX, delay * 2)
 
     async def tick(self) -> int:
         """One poll and the dispatch of what it found; returns how many turns were started. Raises what the read raises."""
@@ -345,6 +422,8 @@ class LinearChatAdapter(BasePlatformAdapter):
         if comment is not None:  # answered or not, its turn is over: what comes next is not for its thread
             self._forget(comment)
         await self._give_up(event.message_id)
+        if event.message_id in self._closing:
+            self._wake.set()
 
     async def _give_up(self, comment_id: str) -> None:
         """Ends the session of a comment that will have no answer. An answer that went out ended it already."""
@@ -421,7 +500,10 @@ class LinearChatAdapter(BasePlatformAdapter):
             except (ls.LinearAuthError, ls.SourceError) as err:
                 return SendResult(success=False, error=str(err), retryable=getattr(err, "nothing_created", True),  # an auth refusal posted nothing
                                   retry_after=float(getattr(err, "retry_after", 0)) or None)
-        return await self._answer(target, content)
+        result = await self._answer(target, content)
+        if target.id in self._unsent:  # ``_run`` may be in the slow check, and nothing in Linear will announce this
+            self._wake.set()
+        return result
 
     async def _answer(self, target: lc.Comment, content: str) -> SendResult:
         """Posts the answer of exactly this comment and settles it."""

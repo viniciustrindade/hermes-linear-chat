@@ -14,10 +14,13 @@ import time
 import types
 import unittest
 import urllib.error
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
+
+from aiohttp import web
 
 HOME = tempfile.mkdtemp(prefix="linear-chat-home-")
 os.environ["HERMES_HOME"] = HOME
@@ -58,6 +61,7 @@ class FakeReader:
         self.kept = []  # per commit: the oldest comment a restart has to read again
         self.issue = "State: Todo"  # an Exception is raised, a callable is run
         self.asked = []  # the comments whose issue was read
+        self.unfinished = False
 
     def commit(self, keep_from=None):
         self.kept.append(keep_from)
@@ -207,7 +211,7 @@ class Enablement(unittest.TestCase):
             return adapter_mod.env_enablement()
 
     def test_four_variables_enable_it_and_the_owner_is_the_only_allowed_user(self):
-        self.assertEqual(self.enable(), {**EXTRA, "language": "en", "scope": chat.SCOPE, "ignore_prefix": "", "notice_delivery": "private"})
+        self.assertEqual(self.enable(), {**EXTRA, "language": "en", "scope": chat.SCOPE, "ignore_prefix": "", "worker_url": "", "notice_delivery": "private"})
 
     def test_what_is_seeded_is_what_the_adapter_reads_back(self):
         extra = self.enable(LINEAR_CHAT_INTERVAL="30", LINEAR_CHAT_LANGUAGE="pt", LINEAR_CHAT_SCOPE="read,write", LINEAR_CHAT_IGNORE_PREFIX="[bot]")
@@ -1310,6 +1314,276 @@ class Lifecycle(Base):
         self.assertIsNone(self.state.state("c9"))
         adapter._state = None  # keep the shared fixture open for the cleanup
         adapter._task.cancel()
+
+
+TOKEN = "hlc_" + "a1" * 32
+
+
+class FakeWorker:
+    """The Worker's side of the socket, over a real one: ``GET /socket`` with the token."""
+
+    def __init__(self, status=101, pongs=True):
+        self.status, self.pongs, self.sockets, self.asked = status, pongs, [], []
+
+    async def _socket(self, request):
+        self.asked.append(request.headers.get("Authorization"))
+        if self.status != 101:
+            return web.Response(status=self.status)
+        socket = web.WebSocketResponse(autoping=self.pongs)
+        await socket.prepare(request)
+        self.sockets.append(socket)
+        async for _ in socket:
+            pass
+        return socket
+
+    async def ring(self):
+        await self.sockets[-1].send_str("read")
+
+    @asynccontextmanager
+    async def serve(self):
+        app = web.Application()
+        app.router.add_get("/socket", self._socket)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        try:
+            yield f"http://127.0.0.1:{runner.addresses[0][1]}"
+        finally:
+            for socket in self.sockets:
+                await socket.close()
+            await runner.cleanup()
+
+
+async def until(true, seconds=5):
+    async with asyncio.timeout(seconds):
+        while not true():
+            await asyncio.sleep(0.005)
+
+
+class Signals(Base):
+    """With the Worker, a signal starts the read; the interval is for when there is no socket, and the slow check for a silent webhook."""
+
+    def setUp(self):
+        super().setUp()
+        self.worker = FakeWorker()
+        for name, value in {"GAP": 0.01, "REDIAL_MIN": 0.01, "REDIAL_MAX": 0.02}.items():
+            patcher = mock.patch.object(adapter_mod, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    async def start(self, url, interval=30, token=TOKEN):
+        adapter = self.make(extra={**EXTRA, "worker_url": url, "interval_seconds": interval})
+        with mock.patch.dict(os.environ, {adapter_mod.WORKER_TOKEN_ENV: token}):
+            self.assertTrue(await adapter.connect())
+        self.addAsyncCleanup(adapter.disconnect)
+        return adapter
+
+    async def quiet(self, adapter):
+        """Connected, and resting after the read the connection asked for (and the second one, for what was not there yet)."""
+        await until(lambda: adapter._listening and self.reader.polls)
+        adapter._interval = 0.01
+        polls = -1
+        while polls != self.reader.polls:
+            polls = self.reader.polls
+            await asyncio.sleep(0.1)
+        adapter._interval = 30
+
+    async def test_a_signal_starts_the_read(self):
+        async with self.worker.serve() as url:
+            adapter = await self.start(url)
+            await self.quiet(adapter)
+            self.assertEqual(self.worker.asked, [f"Bearer {TOKEN}"])
+            self.reader.batches = [[comment("c1")]]
+            await self.worker.ring()
+            await until(lambda: self.events)
+            self.assertEqual([event.message_id for event in self.events], ["c1"])
+
+    async def test_what_came_while_the_socket_was_down_is_read_when_it_is_back(self):
+        async with self.worker.serve() as url:
+            adapter = await self.start(url)
+            await self.quiet(adapter)
+            polls = self.reader.polls
+            self.reader.batches = [[], [comment("c1")]]
+            await self.worker.sockets[-1].close()
+            await until(lambda: self.events)
+            self.assertEqual(len(self.worker.sockets), 2)
+            self.assertGreaterEqual(self.reader.polls, polls + 2, "one read when it fell, one when it came back")
+
+    async def test_without_the_socket_it_reads_at_the_interval(self):
+        self.worker.status = 401
+        async with self.worker.serve() as url:
+            with self.assertLogs(adapter_mod.logger, "WARNING") as logs:
+                adapter = await self.start(url)
+                adapter._interval = 0.01
+                await until(lambda: self.reader.polls > 10 and len(self.worker.asked) > 3)
+            self.assertFalse(adapter._listening)
+            self.assertEqual(len(logs.output), 1, "one warning per outage")
+            self.assertIn("401", logs.output[0])
+            self.assertNotIn(TOKEN, logs.output[0])
+
+    async def test_without_the_token_or_the_library_it_polls_and_says_so(self):
+        for token, missing in (("", {}), (TOKEN, {"aiohttp": None})):
+            with self.subTest(token=bool(token)), mock.patch.dict(sys.modules, missing), self.assertLogs(adapter_mod.logger, "ERROR") as logs:
+                adapter_mod._logged.clear()
+                self.reader.polls = 0
+                adapter = await self.start("https://worker.example", token=token)
+                adapter._interval = 0.01
+                await until(lambda: self.reader.polls > 3)
+                await adapter.disconnect()
+                self.assertEqual(len(logs.output), 1)
+                self.state = chat.ChatState(Path(self.tmp.name) / "linear-chat.sqlite3")
+                self.addCleanup(self.state.close)
+
+    async def test_a_socket_that_stopped_answering_is_opened_again(self):
+        self.worker.pongs = False
+        with mock.patch.object(adapter_mod, "HEARTBEAT", 0.05):
+            async with self.worker.serve() as url:
+                await self.start(url)
+                await until(lambda: len(self.worker.sockets) > 1)
+
+    async def test_it_dials_less_and_less_until_a_connection_lasts(self):
+        adapter, waits, lasts, clock = self.make(), [], [0, 0, 0, 0, 0, 0, 90, 0], [0.0]
+
+        def session(**_):
+            clock[0] += lasts.pop(0)
+            raise OSError("down")
+
+        async def sleep(seconds):
+            waits.append(seconds)
+            if not lasts:
+                raise asyncio.CancelledError
+
+        loop = types.SimpleNamespace(time=lambda: clock[0])
+        with mock.patch.multiple(adapter_mod, REDIAL_MIN=2, REDIAL_MAX=60), mock.patch("aiohttp.ClientSession", session), \
+                mock.patch.object(adapter_mod.random, "uniform", lambda low, high: 1), mock.patch.object(adapter_mod.asyncio, "sleep", sleep), \
+                mock.patch.object(adapter_mod.asyncio, "get_running_loop", lambda: loop), self.assertLogs(adapter_mod.logger, "WARNING"):
+            with self.assertRaises(asyncio.CancelledError):
+                adapter._interval = 10
+                await adapter._listen("https://worker.example", TOKEN)
+        self.assertEqual(waits, [2, 4, 8, 16, 32, 60, 2, 4])
+
+    async def test_disconnect_closes_the_socket(self):
+        async with self.worker.serve() as url:
+            adapter = await self.start(url)
+            await until(lambda: self.worker.sockets)
+            await adapter.disconnect()
+            await until(lambda: self.worker.sockets[0].closed)
+            await asyncio.sleep(0.1)
+            self.assertEqual(len(self.worker.sockets), 1, "and does not dial again")
+
+
+class Rest(Base):
+    """How long ``_run`` waits after each read, and whether a signal may cut it short."""
+
+    async def waits(self, *batches, listening=True, ends=(), before=lambda adapter: None):
+        """Runs one cycle per batch; ``ends`` says which waits a signal ended."""
+        adapter, seen = self.make(), []
+        adapter._stop, adapter._interval, adapter._listening, adapter._worker = asyncio.Event(), 10, listening, ("https://worker.example", TOKEN)
+        self.reader.batches = list(batches)
+        before(adapter)
+
+        async def rest(seconds, wakeable):
+            seen.append((seconds, wakeable))
+            if len(seen) == len(batches):
+                adapter._stop.set()
+            return len(seen) - 1 in ends
+
+        with mock.patch.object(adapter, "_rest", rest):
+            await adapter._run()
+        return seen
+
+    async def test_with_the_socket_up_only_a_slow_check_is_left(self):
+        self.assertEqual(await self.waits([], []), [(adapter_mod.CHECK, True)] * 2)
+        self.assertEqual(await self.waits([], [], listening=False), [(10, True)] * 2)
+
+    async def test_a_signal_that_finds_nothing_is_followed_by_one_more_read(self):
+        """Nothing says the API has the comment already when the webhook arrives."""
+        self.assertEqual(await self.waits([], [], [], ends={0}), [(adapter_mod.CHECK, True), (10, True), (adapter_mod.CHECK, True)])
+
+    async def test_a_signal_that_finds_a_comment_is_not(self):
+        self.assertEqual(await self.waits([], [comment("c1")], ends={0}), [(adapter_mod.CHECK, True)] * 2)
+
+    async def test_what_is_left_to_do_keeps_the_interval(self):
+        left = {
+            "held": lambda adapter: adapter._held.append(comment("c1")),
+            "unsent": lambda adapter: adapter._unsent.update(c1=(comment("c1"), "x", T0)),
+            "closing": lambda adapter: adapter._closing.add("c1"),
+            "reader": lambda adapter: setattr(self.reader, "unfinished", True),
+        }
+        for name, change in left.items():
+            with self.subTest(name), mock.patch.object(adapter_mod.LinearChatAdapter, "tick", mock.AsyncMock(return_value=0)):
+                self.reader.unfinished = False
+                self.assertEqual(await self.waits([], before=change), [(10, True)])
+
+    async def test_no_signal_shortens_a_wait_after_a_failure_or_one_linear_asked_for(self):
+        self.assertEqual(await self.waits(ls.SourceError("down")), [(20, False)])
+        self.assertEqual(await self.waits(ls.SourceError("HTTP 429", retry_after=400)), [(400, False)])
+        self.assertEqual(await self.waits([], before=lambda adapter: setattr(adapter, "_quiet_until", T0 + timedelta(seconds=60))), [(10, False)])
+
+    async def test_what_is_refused_after_the_read_ends_the_slow_check(self):
+        """The turn answers long after the read that started it: ``_run`` is resting, and nothing in Linear will send a signal."""
+        adapter = self.make()
+        self.reader.batches = [[comment("c1")]]
+        await adapter.tick()
+        self.poster.fail = [ls.SourceError("HTTP 502", nothing_created=True)]
+        await adapter.send("ENG-123", "x", reply_to="c1", metadata=FINAL)
+        self.assertTrue(adapter._wake.is_set())
+        adapter._wake.clear()
+        self.poster.fail = [ls.SourceError("HTTP 502", nothing_created=True)]
+        await adapter.tick()
+        self.assertIn("c1", adapter._unsent)
+        self.assertFalse(adapter._wake.is_set(), "refused again by the cycle itself: the next one is at the interval")
+
+    async def test_a_session_left_open_ends_the_slow_check(self):
+        adapter = self.make()
+        self.reader.batches = [[comment("c1")]]
+        await adapter.tick()
+        await adapter.on_processing_start(self.events[0])
+        self.poster.give_up_fails = ls.SourceError("HTTP 429", retry_after=60)
+        await adapter.on_processing_complete(self.events[0], ProcessingOutcome.FAILURE)
+        self.assertEqual(adapter._closing, {"c1"})
+        self.assertTrue(adapter._wake.is_set())
+
+    async def test_a_long_wait_that_is_not_the_slow_check_reports_nothing(self):
+        with self.assertNoLogs(adapter_mod.logger, "WARNING"), mock.patch.object(adapter_mod, "CHECK", 10):
+            self.reader.unfinished = True
+            await self.waits([], [comment("c1")])
+
+    async def test_a_signal_that_comes_during_the_slow_check_is_not_a_missing_one(self):
+        def found():
+            adapter._wake.set()
+            return [comment("c1")]
+
+        polls, adapter = iter([list, found]), None
+
+        def before(made):
+            nonlocal adapter
+            adapter = made
+            self.reader.poll = lambda: next(polls)()
+
+        with self.assertNoLogs(adapter_mod.logger, "WARNING"):
+            await self.waits([], [], before=before)
+        self.assertEqual(len(self.events), 1)
+
+    async def test_a_comment_only_the_slow_check_found_is_reported(self):
+        with self.assertLogs(adapter_mod.logger, "WARNING") as logs:
+            await self.waits([], [comment("c1")])
+        self.assertIn("webhook", logs.output[0])
+        for id_, case in (("signalled", {"ends": {0}}), ("no-socket", {"listening": False})):
+            with self.subTest(id_), self.assertNoLogs(adapter_mod.logger, "WARNING"):
+                await self.waits([], [comment(id_)], **case)
+                self.assertEqual(self.events[-1].message_id, id_)
+
+    async def test_signals_in_a_row_are_one_read_per_gap(self):
+        adapter = self.make()
+        adapter._stop = asyncio.Event()
+        adapter._wake.set()
+        with mock.patch.object(adapter_mod, "GAP", 0.05):
+            began = time.monotonic()
+            self.assertTrue(await adapter._rest(5, True))
+            self.assertGreaterEqual(time.monotonic() - began, 0.045)
+            self.assertFalse(await adapter._rest(0.01, False), "not a signal")
 
 
 if __name__ == "__main__":

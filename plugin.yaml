@@ -2,11 +2,12 @@ name: hermes-linear-chat
 label: Linear chat
 # `kind: platform` on purpose: Hermes keeps the variables declared secret here out of the environment of the agent's tools.
 kind: platform
-version: 0.2.0
+version: 0.3.0
 requires_hermes: ">=1.0.6"
 description: >
   Talk to your agent from Linear comments. Write a normal comment on an issue, with no mention, and the answer comes back in the same
-  thread, from your own Linear app. It polls the Linear API: no webhook, no open port, no public address.
+  thread, from your own Linear app. No open port and no public address: it polls the Linear API, or a small Cloudflare Worker of yours
+  tells it when to read.
 author: viniciustrindade
 license: MIT
 homepage: https://github.com/viniciustrindade/hermes-linear-chat
@@ -36,6 +37,15 @@ optional_env:
     description: "Seconds between two reads of Linear, 5 to 300 (default 10)"
     prompt: "Seconds between reads (or empty)"
     password: false
+  - name: LINEAR_CHAT_WORKER_URL
+    description: "Address of your Cloudflare Worker, for answers without the wait of the interval (see the README)"
+    prompt: "Worker address, https://… (or empty)"
+    password: false
+  - name: LINEAR_CHAT_WORKER_TOKEN
+    description: "The token you gave that Worker (LINEAR_CHAT_WORKER_TOKEN there too)"
+    prompt: "Worker token (or empty)"
+    password: true
+    secret: true
   - name: LINEAR_CHAT_LANGUAGE
     description: "Language of the few texts the plugin writes itself: en (default) or pt"
     prompt: "Language, en or pt (or empty)"

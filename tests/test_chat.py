@@ -401,6 +401,18 @@ class WhatIsWrittenInsideASession(Base):
         with self.sessions_raise(ls.LinearAuthError("FORBIDDEN")), self.assertLogs(chat.logger, logging.WARNING):
             self.assertEqual(self.take(10), ["c1"])
 
+    def test_one_that_cannot_be_read_is_asked_for_again_soon_but_not_for_ever(self):
+        """Linear may forbid it for good, and the slow check is there for that."""
+        self.start()
+        self.assertFalse(self.reader.unfinished)
+        with self.sessions_raise(ls.LinearAuthError("FORBIDDEN")), self.assertLogs(chat.logger, logging.WARNING):
+            self.poll_at(10)
+            self.assertTrue(self.reader.unfinished)
+            self.poll_at(20)
+            self.assertFalse(self.reader.unfinished)
+        self.poll_at(30)
+        self.assertFalse(self.reader.unfinished)
+
     def test_when_the_failure_moves_from_one_to_the_other_each_has_its_warning(self):
         self.start()
         with self.assertLogs(chat.logger, logging.WARNING) as logs:
@@ -704,7 +716,9 @@ class WhenTheBacklogIsLongerThanOnePoll(Base):
         first = self.take(self.CAP + 60)
         self.assertEqual(len(first), self.CAP)
         self.assertEqual(self.state.cursor(), T0, "the cursor must not jump over the comments this poll did not read")
+        self.assertTrue(self.reader.unfinished, "the adapter must come back at the interval, no signal announces the rest")
         second = self.take(self.CAP + 70)
+        self.assertFalse(self.reader.unfinished)
         self.assertEqual(sorted(self.ids(first) + self.ids(second)), [f"c{n:03d}" for n in range(1, self.CAP + 51)])
         self.assertEqual(self.state.cursor(), T0 + timedelta(seconds=self.CAP + 60), "back at the start of the first poll of the backlog")
         self.assertEqual(self.take(self.CAP + 80), [])
@@ -991,6 +1005,17 @@ class Settings(unittest.TestCase):
             self.assertEqual(self.parse(language=language.upper()).language, language)
         with self.assertRaises(ValueError):
             self.parse(language="xx")
+
+    def test_the_worker_is_an_https_address_and_a_bad_one_is_not_echoed(self):
+        for given, kept in ((None, ""), ("", ""), ("  ", ""), (" https://chat.example.workers.dev/ ", "https://chat.example.workers.dev"),
+                            ("http://127.0.0.1:8787", "http://127.0.0.1:8787")):
+            self.assertEqual(self.parse(worker_url=given).worker_url, kept)
+        for bad in ("http://chat.example.workers.dev", "chat.example.workers.dev", "https://", "https://user:pw@chat.example", "https://chat.example/?t=pw",
+                    "https://chat.example/#pw", "https://[pw", "https://chat.example:pw", 7):
+            with self.assertRaises(ValueError, msg=repr(bad)) as caught:
+                self.parse(worker_url=bad)
+            self.assertIn("LINEAR_CHAT_WORKER_URL", str(caught.exception))
+            self.assertNotIn("pw", str(caught.exception))
 
 
 class TheTextIsData(unittest.TestCase):
